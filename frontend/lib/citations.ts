@@ -18,7 +18,21 @@ export function splitCitations(text: string): Segment[] {
   return segments;
 }
 
-export interface Source { id: string; title: string; doc: string }
+export interface Source { id: string; title: string; doc: string; hasHeading: boolean }
+
+// The articles in the help center, one per policy doc (backend/data/policies, log D45).
+export const HELP_DOCS: ReadonlySet<string> = new Set(["escalation", "plans", "refunds", "troubleshooting"]);
+
+/** Same rule as slugify in backend/app/help.py, so a section's anchor matches its article. */
+export function helpSlug(heading: string): string {
+  return heading.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+/** Link to the cited section in the help center, or null for anything that is not a help article. */
+export function helpHref(source: Source): string | null {
+  if (!HELP_DOCS.has(source.doc)) return null;
+  return source.hasHeading ? `/help/${source.doc}#${helpSlug(source.title)}` : `/help/${source.doc}`;
+}
 
 /** Cited policy sections in order of first mention, titled from the turn's retrieve_policy output. */
 export function citedSources(text: string, tools: readonly ToolCall[]): Source[] {
@@ -33,7 +47,8 @@ export function citedSources(text: string, tools: readonly ToolCall[]): Source[]
   const ids = [...new Set(splitCitations(text).flatMap((s) => (s.kind === "cite" ? [s.value] : [])))];
   return ids.map((id) => {
     const doc = id.split(":")[0];
-    return { id, doc, title: headings.get(id) ?? `${doc[0].toUpperCase()}${doc.slice(1)} policy` };
+    const heading = headings.get(id);
+    return { id, doc, title: heading ?? `${doc[0].toUpperCase()}${doc.slice(1)} policy`, hasHeading: heading !== undefined };
   });
 }
 

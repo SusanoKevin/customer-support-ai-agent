@@ -88,9 +88,8 @@ async def test_turns_on_one_session_run_one_at_a_time():  # review M2, log L13
     assert sorted(customer[1:]) == ["hello", "refund $20 on in_m1"]
 
 
-def _refund_ok(response: httpx.Response) -> bool:
-    return any(name == "tool" and data["name"] == "issue_refund" and data["ok"]
-               for name, data in _parse_sse(response.text))
+def _ticket_id(response: httpx.Response) -> str:
+    return next(data["ticket_id"] for name, data in _parse_sse(response.text) if name == "escalation")
 
 
 async def test_each_visitor_gets_their_own_copy_of_the_demo_billing_data():  # review H1
@@ -100,5 +99,18 @@ async def test_each_visitor_gets_their_own_copy_of_the_demo_billing_data():  # r
     first = await _post(app, {"session_id": "session-a001", "workspace_id": "visitor-a1", "message": "refund"})
     other = await _post(app, {"session_id": "session-b001", "workspace_id": "visitor-b1", "message": "refund"})
     again = await _post(app, {"session_id": "session-a002", "workspace_id": "visitor-a1", "message": "refund"})
-    assert _refund_ok(first) and _refund_ok(other)
-    assert not _refund_ok(again)  # one visitor's "New session" keeps their refund history
+    assert _ticket_id(first) != _ticket_id(other)  # each visitor files into their own ticket store
+    assert _ticket_id(again) == _ticket_id(first)  # one visitor's "New session" still finds their open ticket
+
+
+async def test_client_ip_reaches_the_new_device_signal():  # log D38
+    deps = make_deps(C("provide_identity", **MAYA), C("refund_request", amount_usd=30, pressure=True, **MAYA))
+    app = create_app(deps=replace(deps, settings=deps.settings.model_copy(update={"client_ip_header": "x-client-ip"})))
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        await client.post("/api/chat", json={"session_id": "session-home", "message": "maya 4242"},
+                          headers={"x-client-ip": "203.0.113.7"})
+        away = await client.post("/api/chat", json={"session_id": "session-away", "message": "URGENT refund $30"},
+                                 headers={"x-client-ip": "198.51.100.9"})
+    escalations = [data for name, data in _parse_sse(away.text) if name == "escalation"]
+    assert [e["reason"] for e in escalations] == ["risk_review"]

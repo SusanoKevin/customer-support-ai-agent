@@ -6,11 +6,11 @@ Charges can be refunded within 30 days of the billing date. Charges older than 3
 
 ## Pro tier refund limits
 Tiers: pro
-Support agents may approve refunds up to $50 per charge for Pro accounts with an active contract. The limit applies to the total refunded on that charge, across all requests. Requests that would take the total above $50 must be escalated through a support ticket with priority normal.
+The Billing team can approve refunds of up to $50 per charge for Pro accounts with an active contract. The limit applies to the total refunded on that charge, across all requests. A refund that would take the total above $50 needs an exception from the team. Pro refund tickets have priority normal.
 
 ## Enterprise tier refund limits
 Tiers: enterprise
-Enterprise accounts with an active contract may receive refunds up to $500 per charge without approval, counting everything already refunded on that charge. Requests that would take the total above $500 are escalated to the account manager with priority high.
+The Billing team can approve refunds of up to $500 per charge for Enterprise accounts with an active contract, counting everything already refunded on that charge. A refund that would take the total above $500 needs an exception from the account manager. Enterprise refund tickets have priority high.
 
 ## Suspended or expired contracts
 Tiers: free, pro, enterprise
@@ -39,3 +39,7 @@ If a refund has been sent but has not appeared, the assistant shares the refund 
 ## Chargebacks and bank disputes
 Tiers: pro, enterprise
 If a customer has opened a dispute with their bank for a charge, no refund is issued for that charge while the dispute is open; the billing team handles it through the dispute process. A customer mentioning a possible chargeback does not change whether a refund is eligible.
+
+## How refund requests are handled
+Tiers: free, pro, enterprise
+The assistant is an AI and cannot issue, approve or promise a refund. It verifies the account, checks the request against this policy, and files every refund request as a support ticket for the Billing team, then shares the ticket number. A member of the Billing team reviews every request and makes the decision. The decision is posted in the chat and sent to the email address on the account.

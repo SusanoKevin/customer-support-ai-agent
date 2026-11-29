@@ -37,6 +37,11 @@ def find_account(user_id: str) -> Account | None:
     return next((a for a in load_accounts() if a.user_id == user_id), None)
 
 
+def find_by_email(email: str) -> Account | None:
+    normalized = email.strip().lower()
+    return next((a for a in load_accounts() if a.email == normalized), None)
+
+
 def verify_account(email: str, last4: str) -> ToolResult:
     normalized = email.strip().lower()
     if "@" not in normalized:

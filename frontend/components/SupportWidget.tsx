@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { ChatRequestError, streamChat } from "@/lib/api";
-import { applyEvent, failTurn, initialConversation, sessionTotals, startTurn, type Channel, type Conversation } from "@/lib/conversation";
+import { ChatRequestError, fetchUpdates, streamChat } from "@/lib/api";
+import { applyEvent, applyUpdates, failTurn, initialConversation, sessionTotals, startTurn, type Channel, type Conversation } from "@/lib/conversation";
 import { getServerSessionId, getSessionId, resetSessionId, subscribeSessionId } from "@/lib/session";
 import { Composer } from "./chat/Composer";
 import { MessageBubble } from "./chat/MessageBubble";
@@ -13,11 +13,15 @@ type View = "chat" | "voice" | "trace";
 
 const AGENT_BUSY = "The support agent is still working on the last request. Ask the customer to wait a moment.";
 const AGENT_FAILED = "The support agent couldn't be reached just now. Ask the customer to try again in a moment.";
+const PERSON_IN_CHAT = "A member of our support team has joined this chat. Please continue with them in text.";
+// A person can join at any time, so the widget always checks, faster once a person is involved (log D41).
+const POLL_ACTIVE_MS = 2000;
+const POLL_IDLE_MS = 10000;
 
 const SUGGESTIONS = [
   "What is your refund policy for Pro plans?",
   "I want a $30 refund on invoice in_m1. maya@example.com, last 4 is 4242",
-  "I want an $80 refund on invoice in_m1. maya@example.com, last 4 is 4242",
+  "Where can I read about refund timing?",
   "Can I talk to a person?",
 ];
 
@@ -34,6 +38,32 @@ export function SupportWidget() {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
+  const cursorRef = useRef(0);
+  useEffect(() => {
+    cursorRef.current = conversation.updatesCursor;
+  }, [conversation.updatesCursor]);
+  const hasChat = conversation.messages.length > 0;
+  const isPersonInvolved = conversation.mode !== "bot";
+  useEffect(() => {
+    if (!sessionId || !hasChat) return;
+    const controller = new AbortController();
+    const timer = setInterval(() => {
+      fetchUpdates(sessionId, cursorRef.current, controller.signal)
+        .then((update) => setConversation((c) => applyUpdates(c, update)))
+        .catch(() => undefined); // a missed poll is retried on the next tick
+    }, isPersonInvolved ? POLL_ACTIVE_MS : POLL_IDLE_MS);
+    return () => {
+      clearInterval(timer);
+      controller.abort();
+    };
+  }, [sessionId, hasChat, isPersonInvolved]);
+
+  const isHumanMode = conversation.mode === "human";
+  const stopCall = call.stop;
+  useEffect(() => {
+    if (isHumanMode) stopCall(); // the Live model must never talk over a person
+  }, [isHumanMode, stopCall]);
+
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
   }, [conversation.messages, view, isOpen]);
@@ -41,6 +71,7 @@ export function SupportWidget() {
   /** One agent turn, from the chat box or a voice tool call. Resolves with the reply text; never throws. */
   async function runTurn(text: string, via: Channel): Promise<string> {
     if (!sessionId) return AGENT_FAILED;
+    if (via === "voice" && conversation.mode === "human") return PERSON_IN_CHAT;
     if (busyRef.current) return AGENT_BUSY;
     busyRef.current = true;
     const controller = new AbortController();
@@ -71,6 +102,7 @@ export function SupportWidget() {
   }
 
   function startVoice() {
+    if (isHumanMode) return;
     setView("voice");
     call.start(); // still inside the mic click
   }
@@ -86,7 +118,8 @@ export function SupportWidget() {
   const lastIndex = conversation.messages.length - 1;
   const lastPrompt = conversation.lastPrompt;
   const retry = lastPrompt ? () => send(lastPrompt) : undefined;
-  const title = view === "voice" ? "Voice call" : "Support Agent";
+  const title = view === "voice" ? "Voice call" : isHumanMode ? `${conversation.humanAgent ?? "Our team"} (Support team)` : "Support Agent";
+  const subtitle = isHumanMode ? "A person from our team is in this chat." : "AI assistant. Answers questions and routes requests to our team.";
 
   return (
     <>
@@ -106,7 +139,7 @@ export function SupportWidget() {
             )}
             <div className="min-w-0">
               <h2 className="text-sm font-semibold">{title}</h2>
-              <p className="truncate text-[11px] text-muted">Billing, refunds and plans. A person can take over.</p>
+              <p className="truncate text-[11px] text-muted">{subtitle}</p>
             </div>
             <div className="ml-auto flex shrink-0 gap-1">
               <IconButton label="Show trace" isPressed={view === "trace"} onClick={() => setView(view === "trace" ? "chat" : "trace")}>
@@ -150,7 +183,7 @@ export function SupportWidget() {
                   Voice call in progress. Tap to return.
                 </button>
               )}
-              <Composer disabled={conversation.busy || !sessionId} onSend={send} onMic={startVoice} />
+              <Composer disabled={conversation.busy || !sessionId} onSend={send} onMic={isHumanMode ? undefined : startVoice} />
             </>
           )}
         </div>

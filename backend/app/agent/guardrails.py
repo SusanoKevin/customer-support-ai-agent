@@ -44,3 +44,23 @@ def grounding_gate(answer: str, chunks: list[Chunk]) -> GateResult:
     if not cited <= {c.chunk_id for c in chunks}:
         return GateResult(passed=False, reason="unknown_citation")
     return PASSED
+
+
+# The AI has no authority, so it never commits to an outcome, an amount or a timeline for this
+# customer (log D43). Policy facts ("refunds typically appear within 5 to 10 business days") and
+# records ("your refund was issued on 16 Nov") stay allowed: they describe, they do not promise.
+PROMISES = re.compile(
+    r"\byou(?:'ll| will) (?:receive|get|be (?:refunded|credited|reimbursed|approved))\b"
+    r"|\byou(?:'re| are) (?:eligible|entitled|approved|qualified)\b"
+    r"|\byou qualify\b"
+    r"|\b(?:i|we)(?:'ll| will| can| am going to| are going to) (?:refund|issue|process|approve|credit|reimburse)\b"
+    r"|\b(?:will|should|is going to) be (?:refunded|approved|credited|reimbursed|issued)\b"
+    r"|\bguarantee",
+    re.IGNORECASE,
+)
+
+
+def promise_gate(answer: str) -> GateResult:
+    if PROMISES.search(answer):
+        return GateResult(passed=False, reason="promise_in_answer")
+    return PASSED

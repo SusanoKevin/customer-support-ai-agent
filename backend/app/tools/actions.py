@@ -1,27 +1,30 @@
-"""Tool 3: refund and ticket actions.
+"""Tool 3: the refund policy check, tickets, and the human agent's decisions.
 
-Tier, contract status, and every billing fact are looked up from records on the server.
-The model only supplies who, which charge, how much, and why, so it cannot talk its way
-into a bigger refund. `approve_refund` is for human reviewers and is not a model tool.
+The AI has no tool that moves money (log D40). `check_refund_policy` runs every refund rule
+against the records and writes nothing: its verdict is a triage note on the ticket for the human
+agent, never an answer to the customer. `decide_refund` and `resolve_ticket` are for human agents
+in the console and are not model tools.
 """
 
 import uuid
 from dataclasses import replace
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import MappingProxyType
 from typing import Any
 
 from app.tools.accounts import Account, Tier, find_account
 from app.tools.base import ToolError, ToolResult
 from app.tools.billing import BillingRecords, ChargeView, Refund, find_charge_view, refund_as_dict
-from app.tools.stores import Priority, RefundLedger, Ticket, TicketStore
+from app.tools.stores import (
+    TICKET_SOURCES, Priority, RefundLedger, Resolution, Team, Ticket, TicketMessage, TicketSource, TicketStore,
+)
 
 # Limits apply to the total refunded on one charge, across all requests (D19 rule 8).
 REFUND_LIMITS_USD: dict[Tier, float] = {"free": 0.0, "pro": 50.0, "enterprise": 500.0}
 REFUND_FREQUENCY_DAYS = 90
-HIGH_PRIORITY_REASONS = frozenset({"security_or_legal", "outage"})
+HIGH_PRIORITY_REASONS = frozenset({"security_or_legal", "outage", "risk_review"})
 ENTERPRISE_HIGH_REASONS = frozenset({
-    "over_tier_limit", "duplicate_charge", "billed_after_cancellation", "refund_failed",
+    "refund_request", "over_tier_limit", "duplicate_charge", "billed_after_cancellation", "refund_failed",
     "outside_refund_window", "refund_appeal", "charge_dispute_unresolved",
 })
 
@@ -39,6 +42,28 @@ def ticket_priority(reason: str, tier: Tier | None) -> Priority:
     return "normal"
 
 
+BILLING_REASONS = frozenset({
+    "refund_request", "over_tier_limit", "duplicate_charge", "billed_after_cancellation", "outside_refund_window",
+    "refund_frequency_limit", "open_dispute", "contract_not_active", "charge_dispute_unresolved", "refund_failed",
+    "refund_not_received",
+})
+SECURITY_REASONS = frozenset({"identity_not_verified", "risk_review", "security_or_legal"})
+TECHNICAL_REASONS = frozenset({"tool_failure", "outage"})
+# Unanswered questions go to Technical when the closest policy text was a troubleshooting guide.
+TECHNICAL_DOCS = frozenset({"troubleshooting"})
+
+
+def ticket_team(reason: str, doc: str | None = None) -> Team:
+    """Which team gets the ticket, decided in code from why it was filed (log D44)."""
+    if reason in BILLING_REASONS:
+        return "billing"
+    if reason in SECURITY_REASONS:
+        return "account_security"
+    if reason in TECHNICAL_REASONS or doc in TECHNICAL_DOCS:
+        return "technical"
+    return "general"
+
+
 def _require_account(user_id: str) -> Account:
     account = find_account(user_id)
     if account is None:
@@ -46,9 +71,10 @@ def _require_account(user_id: str) -> Account:
     return account
 
 
-def _recent_agent_refund(ledger: RefundLedger, user_id: str, today: date) -> bool:
+def _recent_policy_refund(ledger: RefundLedger, user_id: str, today: date) -> bool:
+    """Exceptions a human made do not use up the one refund the policy allows per 90 days."""
     since = today - timedelta(days=REFUND_FREQUENCY_DAYS)
-    return any(r.kind == "agent" and r.counts_against_charge and r.created_at >= since
+    return any(r.kind == "within_policy" and r.counts_against_charge and r.created_at >= since
                for r in ledger.refunds_for(user_id))
 
 
@@ -72,74 +98,147 @@ def _refund_block(account: Account, view: ChargeView | None, amount: float, ledg
     limit = REFUND_LIMITS_USD[account.tier]
     if view.refunded_usd + amount > limit:
         return {"reason": "over_tier_limit", "limit_usd": limit, "already_refunded_usd": view.refunded_usd}
-    if _recent_agent_refund(ledger, account.user_id, today):
+    if _recent_policy_refund(ledger, account.user_id, today):
         return {"reason": "refund_frequency_limit"}
     return None
 
 
-def issue_refund(*, user_id: str, charge_id: str, amount_usd: float, reason: str, idempotency_key: str,
-                 records: BillingRecords, ledger: RefundLedger, today: date) -> ToolResult:
+HARD_STOPS = frozenset({"charge_not_found", "over_remaining_amount"})
+
+
+def check_refund_policy(*, user_id: str, charge_id: str, amount_usd: float, records: BillingRecords,
+                        ledger: RefundLedger, today: date) -> ToolResult:
+    """Read only. ok=False only for requests no one could grant (no such charge, more than was paid)."""
     if amount_usd <= 0:
         raise ToolError("Refund amount must be positive", retryable=False)
     account = _require_account(user_id)
-
-    previous = ledger.find_by_key(idempotency_key)
-    if previous is not None and previous.user_id == user_id and previous.charge_id == charge_id:
-        return ToolResult(ok=True, data={**refund_as_dict(previous), "replayed": True})
-
     view = find_charge_view(user_id, charge_id, records, ledger, today)
-    block = _refund_block(account, view, round(amount_usd, 2), ledger, today)
-    if block is not None:
+    amount = round(amount_usd, 2)
+    block = _refund_block(account, view, amount, ledger, today)
+    if block is not None and block["reason"] in HARD_STOPS:
         return ToolResult(ok=False, data=block)
-
-    refund = Refund(
-        refund_id=_new_id("rf"), charge_id=charge_id, user_id=user_id, amount_usd=round(amount_usd, 2),
-        reason=reason, kind="agent", status="pending", created_at=today, reference=None,
-        failure_reason=None, idempotency_key=idempotency_key,
-    )
-    ledger.add(refund)
-    return ToolResult(ok=True, data={**refund_as_dict(refund), "replayed": False})
+    return ToolResult(ok=True, data={
+        "verdict": "within_policy" if block is None else "needs_exception",
+        "rule": None if block is None else block.get("flag", block["reason"]),
+        "details": block,
+        "charge_id": charge_id,
+        "amount_usd": amount,
+        "limit_usd": REFUND_LIMITS_USD[account.tier],
+        "refundable_remaining_usd": view.refundable_remaining_usd,
+    })
 
 
 def create_ticket(store: TicketStore, *, user_id: str | None, summary: str, reason: str, priority: Priority,
-                  issue_key: str, packet: dict[str, Any], today: date | None = None) -> ToolResult:
+                  team: Team, issue_key: str, packet: dict[str, Any], source: TicketSource = "ai_agent",
+                  now: datetime | None = None) -> ToolResult:
     """One open ticket per issue. Asking again returns the ticket that already exists."""
     if not summary.strip():
         raise ToolError("Ticket summary is required", retryable=False)
+    if source not in TICKET_SOURCES:
+        raise ToolError(f"Unknown ticket source: {source}", retryable=False)
     existing = store.find_open(issue_key)
     if existing is not None:
         return ToolResult(ok=True, data={**existing.as_dict(), "existing": True})
 
     ticket = Ticket(
         ticket_id=_new_id("tk"), user_id=user_id, summary=summary.strip(), reason=reason, priority=priority,
-        issue_key=issue_key, status="open", created_at=today or date.today(),
-        packet=MappingProxyType(dict(packet)),
+        issue_key=issue_key, status="open", created_at=now or datetime.now(UTC),
+        packet=MappingProxyType(dict(packet)), team=team, source=source,
     )
     store.save(ticket)
     return ToolResult(ok=True, data={**ticket.as_dict(), "existing": False})
 
 
-def approve_refund(store: TicketStore, ledger: RefundLedger, records: BillingRecords, *, ticket_id: str,
-                   approver: str, note: str, charge_id: str, amount_usd: float, today: date) -> ToolResult:
-    """Human reviewer only. May exceed the tier limit, never the charge. Not registered as a model tool."""
-    if not approver.strip() or not note.strip():
-        raise ToolError("Approver and note are required for a human approval", retryable=False)
+def _require_note(reviewer: str, note: str) -> None:
+    if not reviewer.strip() or not note.strip():
+        raise ToolError("A reviewer name and a note are required for a human decision", retryable=False)
+
+
+def _open_ticket(store: TicketStore, ticket_id: str) -> Ticket | None:
     ticket = store.get(ticket_id)
-    if ticket is None or ticket.status != "open" or ticket.user_id is None:
+    return ticket if ticket is not None and ticket.status == "open" else None
+
+
+def decide_refund(store: TicketStore, ledger: RefundLedger, records: BillingRecords, *, ticket_id: str,
+                  reviewer: str, decision: str, amount_usd: float | None, note: str, today: date,
+                  now: datetime, limit_usd: float | None = None, internal_note: str = "") -> ToolResult:
+    """Human agent only, never a model tool. Approve may exceed the tier limit, never what is left on the charge,
+    and never the deciding person's role limit (`limit_usd`, None = no limit)."""
+    _require_note(reviewer, note)
+    if decision not in ("approve", "deny"):
+        raise ToolError(f"Unknown decision: {decision}", retryable=False)
+    ticket = _open_ticket(store, ticket_id)
+    if ticket is None:
         return ToolResult(ok=False, data={"reason": "ticket_not_open"})
+    charge_id = ticket.packet.get("charge_id")
+    if ticket.user_id is None or not charge_id:
+        return ToolResult(ok=False, data={"reason": "not_a_refund_ticket"})
+
+    if decision == "deny":
+        resolution = Resolution(decision="denied", reviewer=reviewer.strip(), note=note.strip(), decided_at=now,
+                                internal_note=internal_note.strip())
+        store.save(replace(ticket, status="resolved", resolution=resolution))
+        return ToolResult(ok=True, data={"ticket_id": ticket_id, "refund": None, "resolution": resolution.as_dict()})
 
     view = find_charge_view(ticket.user_id, charge_id, records, ledger, today)
     if view is None:
         return ToolResult(ok=False, data={"reason": "charge_not_found"})
-    if amount_usd <= 0 or amount_usd > view.refundable_remaining_usd:
+    amount = round(amount_usd or 0.0, 2)
+    if limit_usd is not None and amount > limit_usd:
+        return ToolResult(ok=False, data={"reason": "over_role_limit", "limit_usd": limit_usd})
+    if amount <= 0 or amount > view.refundable_remaining_usd:
         return ToolResult(ok=False, data={"reason": "over_remaining_amount",
                                           "remaining_usd": view.refundable_remaining_usd})
-
+    # Re-checked at decision time: what the policy allows today, not what it allowed when the AI filed it.
+    within = _refund_block(_require_account(ticket.user_id), view, amount, ledger, today) is None
     refund = Refund(
-        refund_id=_new_id("rf"), charge_id=charge_id, user_id=ticket.user_id, amount_usd=round(amount_usd, 2),
-        reason=f"Approved by {approver.strip()}: {note.strip()}", kind="human_approved", status="pending",
+        refund_id=_new_id("rf"), charge_id=charge_id, user_id=ticket.user_id, amount_usd=amount,
+        reason=f"Approved by {reviewer.strip()}: {note.strip()}",
+        kind="within_policy" if within else "human_approved", status="pending",
         created_at=today, reference=None, failure_reason=None, idempotency_key=f"{ticket_id}:{charge_id}",
     )
     ledger.add(refund)
-    store.save(replace(ticket, status="resolved"))
-    return ToolResult(ok=True, data=refund_as_dict(refund))
+    resolution = Resolution(decision="approved", reviewer=reviewer.strip(), note=note.strip(), decided_at=now,
+                            amount_usd=amount, refund_id=refund.refund_id, internal_note=internal_note.strip())
+    store.save(replace(ticket, status="resolved", resolution=resolution))
+    return ToolResult(ok=True, data={"ticket_id": ticket_id, "refund": refund_as_dict(refund),
+                                     "resolution": resolution.as_dict()})
+
+
+def resolve_ticket(store: TicketStore, *, ticket_id: str, reviewer: str, note: str, now: datetime,
+                   internal_note: str = "") -> ToolResult:
+    """Human agent only: closes a ticket that is not a refund decision."""
+    _require_note(reviewer, note)
+    ticket = _open_ticket(store, ticket_id)
+    if ticket is None:
+        return ToolResult(ok=False, data={"reason": "ticket_not_open"})
+    resolution = Resolution(decision="resolved", reviewer=reviewer.strip(), note=note.strip(), decided_at=now,
+                            internal_note=internal_note.strip())
+    store.save(replace(ticket, status="resolved", resolution=resolution))
+    return ToolResult(ok=True, data={"ticket_id": ticket_id, "refund": None, "resolution": resolution.as_dict()})
+
+
+def assign_ticket(store: TicketStore, *, ticket_id: str, owner: str | None) -> ToolResult:
+    """Sets or clears the person working the ticket. Who may do it is checked by the caller (desk/roles.py)."""
+    ticket = store.get(ticket_id)
+    if ticket is None:
+        return ToolResult(ok=False, data={"reason": "ticket_not_found"})
+    store.save(replace(ticket, owner=owner.strip() if owner and owner.strip() else None))
+    return ToolResult(ok=True, data={"ticket_id": ticket_id, "owner": store.get(ticket_id).owner})
+
+
+def add_ticket_message(store: TicketStore, *, ticket_id: str, kind: str, author: str, text: str,
+                       now: datetime) -> ToolResult:
+    """A reply the customer sees, or a staff-only note. The first reply stops the first-response clock."""
+    if kind not in ("reply", "note"):
+        raise ToolError(f"Unknown message kind: {kind}", retryable=False)
+    if not author.strip() or not text.strip():
+        raise ToolError("A message needs an author and text", retryable=False)
+    ticket = store.get(ticket_id)
+    if ticket is None:
+        return ToolResult(ok=False, data={"reason": "ticket_not_found"})
+    message = TicketMessage(kind=kind, author=author.strip(), text=text.strip(), at=now)
+    first_reply = ticket.first_human_reply_at or (now if kind == "reply" else None)
+    store.save(replace(ticket, messages=(*ticket.messages, message), first_human_reply_at=first_reply))
+    return ToolResult(ok=True, data=message.as_dict())
+

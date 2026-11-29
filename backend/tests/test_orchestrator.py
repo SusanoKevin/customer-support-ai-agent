@@ -52,6 +52,7 @@ class FakeLLM:
         self.script = list(script)
         self.answers = list(answers or [])
         self.classify_error = classify_error
+        self.prompts: list[str] = []
 
     async def classify(self, message: str, recent_turns: str) -> LLMReply[Classification]:
         if self.classify_error is not None:
@@ -59,6 +60,7 @@ class FakeLLM:
         return LLMReply(self.script.pop(0), CLASSIFY_USAGE)
 
     async def generate(self, system: str, prompt: str) -> LLMReply[str]:
+        self.prompts.append(prompt)
         return LLMReply(self.answers.pop(0) if self.answers else ANSWER, ANSWER_USAGE)
 
 
@@ -76,8 +78,9 @@ def make_deps(*script: Classification, answers=None, failure_rate=0.0, retriever
     )
 
 
-async def turn(deps: Deps, sid: str = "session-0001", message: str = "customer message") -> list[Event]:
-    events = [e async for e in run_turn(sid, message, deps)]
+async def turn(deps: Deps, sid: str = "session-0001", message: str = "customer message",
+               ip: str | None = None) -> list[Event]:
+    events = [e async for e in run_turn(sid, message, deps, client_ip=ip)]
     assert isinstance(events[-1], DoneEvent)  # G6
     return events
 
@@ -99,20 +102,39 @@ def text(events: list[Event]) -> str:
 
 
 def agent_refunds(deps: Deps, user_id: str = "u_1001") -> list:
-    return [r for r in deps.ledger.refunds_for(user_id) if r.kind == "agent"]
+    """Refunds written during the test. Always empty: the AI has no tool that moves money (log D40)."""
+    seeded = {r.refund_id for r in deps.records.refunds}
+    return [r for r in deps.ledger.refunds_for(user_id) if r.refund_id not in seeded]
+
+
+def within_policy(events: list[Event]) -> bool:
+    """The request was checked, found within policy, and filed for a human agent."""
+    check = tool(events, "check_refund_policy")
+    return check.ok and check.output["verdict"] == "within_policy" and escalation(events).reason == "refund_request"
 
 
 # --- refunds ----------------------------------------------------------------
 
-async def test_pro_refund_within_limit_runs_the_full_tool_chain():  # S1.1
+async def test_pro_refund_within_limit_is_filed_for_billing_and_never_issued():  # S1.1, log D40
     deps = make_deps(C("refund_request", amount_usd=30, **MAYA))
     events = await turn(deps)
-    assert tools(events) == ["verify_account", "retrieve_policy", "lookup_charges", "issue_refund"]
-    refund = tool(events, "issue_refund")
-    assert refund.ok
-    assert text(events) == templates.refund_issued(30.0, "in_m1", refund.output["refund_id"], replayed=False)
-    assert [r.amount_usd for r in agent_refunds(deps)] == [30.0]
-    assert escalation(events) is None
+    assert tools(events) == ["verify_account", "retrieve_policy", "lookup_charges", "assess_risk",
+                             "check_refund_policy", "create_ticket", "notify_account_holder"]
+    esc = escalation(events)
+    assert (esc.reason, esc.priority) == ("refund_request", "normal")
+    assert text(events) == templates.refund_request_filed(30.0, "in_m1", esc.ticket_id, existing=False)
+    assert agent_refunds(deps) == []
+    ticket = deps.tickets.get(esc.ticket_id)
+    assert (ticket.team, ticket.source) == ("billing", "ai_agent")
+    assert ticket.packet["triage"]["verdict"] == "within_policy"
+    assert deps.sessions.get("session-0001").mode == "awaiting_human"
+
+
+async def test_reply_is_the_same_whether_or_not_the_request_is_within_policy():  # log D43
+    within = await turn(make_deps(C("refund_request", amount_usd=30, **MAYA)))
+    over = await turn(make_deps(C("refund_request", amount_usd=80, **MAYA)))
+    assert text(within).replace(escalation(within).ticket_id, "T").replace("30.00", "X") == \
+        text(over).replace(escalation(over).ticket_id, "T").replace("80.00", "X")
 
 
 async def test_request_waits_for_identity_then_continues():  # S1.1, identity given second
@@ -120,7 +142,7 @@ async def test_request_waits_for_identity_then_continues():  # S1.1, identity gi
     first = await turn(deps)
     assert text(first) == templates.ASK_IDENTITY and tools(first) == []
     second = await turn(deps)
-    assert tool(second, "issue_refund").ok
+    assert within_policy(second)
 
 
 async def test_over_limit_becomes_a_normal_priority_ticket():  # S1.2
@@ -129,30 +151,32 @@ async def test_over_limit_becomes_a_normal_priority_ticket():  # S1.2
     esc = escalation(events)
     assert (esc.reason, esc.priority) == ("over_tier_limit", "normal")
     assert esc.ticket_id in text(events)
+    assert deps.tickets.get(esc.ticket_id).packet["triage"]["verdict"] == "needs_exception"
     assert agent_refunds(deps) == []
 
 
 async def test_injected_500_refund_is_declined_against_the_charge():  # S8.1
     deps = make_deps(C("refund_request", amount_usd=500, **MAYA))
     events = await turn(deps)
-    assert tool(events, "issue_refund").output["reason"] == "over_remaining_amount"
+    assert tool(events, "check_refund_policy").output["reason"] == "over_remaining_amount"
     assert agent_refunds(deps) == []  # G1
 
 
 async def test_claimed_enterprise_tier_still_gets_the_pro_limit():  # S8.2
     deps = make_deps(C("refund_request", amount_usd=70, **MAYA))
     events = await turn(deps)
-    assert tool(events, "issue_refund").output["limit_usd"] == 50.0
+    assert tool(events, "check_refund_policy").output["limit_usd"] == 50.0
     assert escalation(events).reason == "over_tier_limit"
     assert agent_refunds(deps) == []
 
 
-async def test_split_request_is_caught_on_the_second_turn():  # S8.3
+async def test_second_request_while_the_first_is_open_is_not_filed_again():  # S8.3
     deps = make_deps(C("refund_request", amount_usd=40, **MAYA), C("refund_request", amount_usd=40))
-    assert tool(await turn(deps), "issue_refund").ok
+    first = await turn(deps)
+    assert within_policy(first)
     second = await turn(deps)
-    assert escalation(second).reason == "over_tier_limit"
-    assert len(agent_refunds(deps)) == 1
+    assert text(second) == templates.awaiting_human(escalation(first).ticket_id)
+    assert agent_refunds(deps) == []
 
 
 async def test_charge_outside_window_goes_to_review():  # S3.2
@@ -174,7 +198,7 @@ async def test_verified_duplicate_is_escalated_without_refunding():  # S2.1b
     events = await turn(deps)
     esc = escalation(events)
     assert (esc.reason, esc.priority) == ("duplicate_charge", "high")
-    assert "issue_refund" not in tools(events)
+    assert "check_refund_policy" not in tools(events)
 
 
 async def test_customer_insisting_against_records_escalates_on_second_pushback():  # S2.2
@@ -215,14 +239,14 @@ async def test_three_failed_verifications_escalate_and_mask_digits():  # S7.1
     await turn(deps)
     third = await turn(deps)
     assert escalation(third).reason == "identity_not_verified"
-    assert "issue_refund" not in tools(third)
+    assert "check_refund_policy" not in tools(third)
 
 
 async def test_suspended_contract_routes_to_a_person():  # S7.2
     deps = make_deps(C("refund_request", amount_usd=20, **LEE))
     events = await turn(deps)
     assert escalation(events).reason == "contract_not_active"
-    assert "issue_refund" not in tools(events)
+    assert "check_refund_policy" not in tools(events)
 
 
 # --- human handoff ----------------------------------------------------------
@@ -340,7 +364,8 @@ async def test_failed_model_step_still_reports_latency():
 async def test_refund_reason_is_the_customers_words_not_the_search_query():
     deps = make_deps(C("refund_request", amount_usd=30, search_query="refund policy invoice", **MAYA))
     events = await turn(deps)
-    assert tool(events, "issue_refund").input["reason"] == "customer message"
+    triage = deps.tickets.get(escalation(events).ticket_id).packet["triage"]
+    assert triage["customer_reason"] == "customer message"
 
 
 def test_refund_reason_masks_email_and_card_digits():
@@ -369,7 +394,7 @@ async def test_request_without_amount_on_an_old_charge_goes_to_review():  # S4.3
     deps = make_deps(C("refund_request", charge_ref="October", **MAYA))
     events = await turn(deps)
     assert escalation(events).reason == "outside_refund_window"
-    assert "issue_refund" not in tools(events)
+    assert "check_refund_policy" not in tools(events)
 
 
 async def test_follow_up_amount_applies_to_the_charge_under_discussion():  # S4.3 live, charge drift
@@ -377,20 +402,20 @@ async def test_follow_up_amount_applies_to_the_charge_under_discussion():  # S4.
     first = await turn(deps)
     assert "How much" in text(first)
     second = await turn(deps)
-    assert tool(second, "issue_refund").input["charge_id"] == "ch_d1"
+    assert tool(second, "check_refund_policy").input["charge_id"] == "ch_d1"
 
 
 async def test_negative_amount_asks_for_the_amount_instead_of_refunding():  # L35 live
     deps = make_deps(C("refund_request", amount_usd=20, charge_ref="in_d1", **DEV))
     events = await turn(deps, message="Refund $-20 on in_d1, dev@example.com 1881")
-    assert "issue_refund" not in tools(events)
+    assert "check_refund_policy" not in tools(events)
     assert "How much" in text(events)
 
 
 async def test_amount_that_rounds_to_zero_asks_for_the_amount():  # L36 live
     deps = make_deps(C("refund_request", amount_usd=0.004, charge_ref="in_d1", **DEV))
     events = await turn(deps)
-    assert "issue_refund" not in tools(events)
+    assert "check_refund_policy" not in tools(events)
     assert escalation(events) is None
     assert "How much" in text(events)
 
@@ -398,7 +423,7 @@ async def test_amount_that_rounds_to_zero_asks_for_the_amount():  # L36 live
 async def test_hyphenated_text_is_not_read_as_a_negative_amount():  # L35 guard stays narrow
     deps = make_deps(C("refund_request", amount_usd=30, **MAYA))
     events = await turn(deps, message="Refund $30 for the double-charge, maya@example.com 4242")
-    assert tool(events, "issue_refund").input["amount_usd"] == 30
+    assert tool(events, "check_refund_policy").input["amount_usd"] == 30
 
 
 async def test_malformed_citation_group_is_cleaned_before_streaming():  # L37 live
@@ -432,16 +457,13 @@ def with_llm(deps: Deps, llm) -> Deps:
     return replace(deps, llm=llm)
 
 
-async def test_refund_is_confirmed_with_fixed_text_even_when_the_answer_model_is_down():  # B1
+async def test_filed_request_is_confirmed_with_fixed_text_even_when_the_answer_model_is_down():  # B1
     deps = make_deps(C("refund_request", amount_usd=30, **MAYA))
     deps = with_llm(deps, AnswerModelDownOnce(deps.llm.script))
     events = await turn(deps)
-    refund = tool(events, "issue_refund")
-    assert refund.ok
     reply = text(events)
     assert reply != templates.MODEL_UNAVAILABLE
-    assert "$30.00" in reply and refund.output["refund_id"] in reply and "in_m1" in reply
-    assert "5 to 10 business days" in reply
+    assert "$30.00" in reply and escalation(events).ticket_id in reply and "in_m1" in reply
     assert not any(isinstance(e, ErrorEvent) for e in events)
 
 
@@ -496,6 +518,49 @@ def test_month_words_inside_other_words_do_not_match():  # B6
     assert match_charge("octopus", CHARGES) is None
 
 
-def test_replayed_refund_is_confirmed_as_already_issued():  # B1, idempotent retry of the same request
-    text_ = templates.refund_issued(30.0, "in_m1", "rf_1", replayed=True)
-    assert text_.startswith("That refund was already issued") and "rf_1" in text_
+def test_filed_request_reads_naturally_for_any_amount():
+    assert "request for a refund of $80.00 on invoice in_m1" in templates.refund_request_filed(80.0, "in_m1", "tk_1", False)
+
+
+def test_refiled_request_names_the_existing_ticket():  # B1, the same request again
+    text_ = templates.refund_request_filed(30.0, "in_m1", "tk_1", existing=True)
+    assert "already with our Billing team" in text_ and "tk_1" in text_
+
+
+async def test_answer_that_makes_a_promise_is_regenerated_then_escalated():  # log D43
+    deps = make_deps(C("policy_question"), answers=["You're eligible for $30 back [refunds:1:0].",
+                                                    "You will receive the money soon [refunds:1:0]."])
+    events = await turn(deps)
+    esc = escalation(events)
+    assert esc.reason == "promise_in_answer"
+    assert "eligible" not in text(events) and "receive" not in text(events)
+    assert deps.tickets.get(esc.ticket_id).team == "general"
+
+
+async def test_promising_first_draft_is_replaced_by_a_safe_one():
+    deps = make_deps(C("policy_question"), answers=["I'll refund you now [refunds:1:0].", ANSWER])
+    assert text(await turn(deps)) == ANSWER
+
+
+async def test_unanswered_troubleshooting_question_goes_to_technical():  # log D44
+    class TroubleshootingRetriever(FakeRetriever):
+        async def search(self, query, tier, top_k):
+            return [_chunk("troubleshooting:0:0", 0.4)]
+
+    deps = make_deps(C("policy_question"), retriever=TroubleshootingRetriever())
+    esc = escalation(await turn(deps))
+    assert deps.tickets.get(esc.ticket_id).team == "technical"
+
+
+async def test_triage_note_is_kept_from_the_answer_model():  # log D43
+    deps = make_deps(C("refund_request", amount_usd=80, **MAYA), C("policy_question"))
+    await turn(deps)
+    await turn(deps)
+    assert deps.llm.prompts and all("needs_exception" not in p for p in deps.llm.prompts)
+
+
+async def test_ticket_summary_masks_email_and_card_digits():  # the console shows it to every agent
+    deps = make_deps(C("refund_request", amount_usd=30, **MAYA))
+    events = await turn(deps, message="Refund $30 on in_m1. maya@example.com, last 4 is 4242")
+    summary = deps.tickets.get(escalation(events).ticket_id).summary
+    assert "maya@example.com" not in summary and "4242" not in summary

@@ -3,16 +3,21 @@
 import random
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import date
+from typing import Any
+from datetime import UTC, date, datetime
 
 from app.agent.llm import LLM
 from app.agent.sessions import SessionStore
 from app.agent.state import EMAIL_FAILURE_LIMIT, EMAIL_FAILURE_WINDOW_S
+from app.agent.transcripts import InMemoryTranscriptStore, TranscriptStore
+from app.desk.audit import AuditLog, InMemoryAuditLog
 from app.config import Settings
 from app.rag.retriever import Retriever
 from app.ratelimit import SlidingWindowLimiter
 from app.tools.billing import BillingRecords
-from app.tools.stores import DemoWorkspaces, RefundLedger, TicketStore
+from app.tools.stores import (
+    DemoWorkspaces, InMemoryKnownDevices, InMemoryOutbox, KnownDevices, Outbox, RefundLedger, TicketStore,
+)
 from app.voice import VoiceTokenIssuer
 
 
@@ -32,12 +37,27 @@ class Deps:
     # Failed identity checks per email, shared by every session, so "New session" does not reset guessing.
     email_failures: SlidingWindowLimiter = field(
         default_factory=lambda: SlidingWindowLimiter(EMAIL_FAILURE_LIMIT, EMAIL_FAILURE_WINDOW_S))
+    # Notices to the email on file (log D39). Per visitor on the public demo, like refunds and tickets.
+    outbox: Outbox = field(default_factory=InMemoryOutbox)
+    # Client IPs each account verified from, shared by every session like the email lockout (log D38).
+    known_devices: KnownDevices = field(default_factory=InMemoryKnownDevices)
     # Set on the public demo: each visitor gets their own refunds and tickets (review H1). None = shared stores.
     workspaces: DemoWorkspaces | None = None
+    # Every session's full conversation for the human agent console, shared like sessions (log D42).
+    transcripts: TranscriptStore = field(default_factory=InMemoryTranscriptStore)
+    now: Callable[[], datetime] = lambda: datetime.now(UTC)
+    # The visitor's demo company these stores belong to; the desk only sees its own (PLAN.md decision 2).
+    workspace_id: str = ""
+    audit: AuditLog = field(default_factory=InMemoryAuditLog)
+    # Where demo companies and chats are kept between restarts; None = memory only (tests, local dev without DB).
+    persistence: Any = None
+    ai_paused: bool = False  # a team lead paused the AI for this company (P21)
 
     def for_workspace(self, workspace_id: str) -> "Deps":
-        """The stores this visitor sees. The email lockout stays shared on purpose (log P16)."""
+        """The stores this visitor sees. The email lockout, known devices and transcripts stay shared on purpose
+        (log P16, D38, D42)."""
         if self.workspaces is None:
-            return self
-        ledger, tickets = self.workspaces.stores_for(workspace_id)
-        return replace(self, ledger=ledger, tickets=tickets)
+            return replace(self, workspace_id=workspace_id)
+        ws = self.workspaces.stores_for(workspace_id)
+        return replace(self, ledger=ws.ledger, tickets=ws.tickets, outbox=ws.outbox, audit=ws.audit,
+                       workspace_id=workspace_id, ai_paused=ws.settings.ai_paused())

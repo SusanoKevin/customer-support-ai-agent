@@ -12,8 +12,9 @@ from app.events import ErrorEvent, Event, StatusEvent, ToolEvent
 from app.tools.base import ToolError, ToolResult, maybe_fail
 
 # Escalation must keep working during the failure demo, so ticket creation is never failed on purpose.
-SIMULATION_EXEMPT = frozenset({"create_ticket"})
-HIDDEN_INPUTS = frozenset({"records", "ledger", "store", "retriever", "today"})
+# The risk check is local code, not an upstream system, so it has nothing to fail (log D38).
+SIMULATION_EXEMPT = frozenset({"create_ticket", "assess_risk"})
+HIDDEN_INPUTS = frozenset({"records", "ledger", "store", "retriever", "today", "outbox"})
 MASKED_INPUTS = frozenset({"last4"})
 
 

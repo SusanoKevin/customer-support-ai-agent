@@ -12,7 +12,8 @@ from app.agent.llm import Classification, Intent
 from app.rag.retriever import Chunk
 from app.tools.accounts import Account
 
-Mode = Literal["bot", "awaiting_human"]
+# awaiting_human: a ticket is open. human: a human agent has taken over the chat and the AI stays silent (log D41).
+Mode = Literal["bot", "awaiting_human", "human"]
 
 # Intents that need a verified account, and the subset that can move money.
 ACCOUNT_INTENTS: frozenset[Intent] = frozenset({"refund_request", "billing_dispute", "refund_status"})
@@ -30,7 +31,7 @@ class Node(StrEnum):
     VERIFY_ACCOUNT = "verify_account"
     RETRIEVE_POLICY = "retrieve_policy"
     DECIDE_ACTION = "decide_action"
-    ISSUE_REFUND = "issue_refund"
+    FILE_REFUND_REQUEST = "file_refund_request"
     ESCALATE = "escalate"
     RESPOND = "respond"
     END = "end"
@@ -41,7 +42,7 @@ STATUS_LABELS: dict[Node, str] = {
     Node.VERIFY_ACCOUNT: "Verifying Account Tier...",
     Node.RETRIEVE_POLICY: "Searching Knowledge Base...",
     Node.DECIDE_ACTION: "Checking policy limits...",
-    Node.ISSUE_REFUND: "Processing refund...",
+    Node.FILE_REFUND_REQUEST: "Filing your request...",
     Node.ESCALATE: "Connecting you to a human...",
     Node.RESPOND: "Writing response...",
 }
@@ -66,10 +67,16 @@ class AgentState:
     last_was_refusal: bool = False
     mode: Mode = "bot"
     open_ticket_id: str | None = None
+    human_agent: str | None = None          # name of the human agent who took over, shown to the customer
     focus_charge_id: str | None = None      # charge under discussion, kept when a follow-up names none
+    # Impostor signals (log D38)
+    accounts_tried: tuple[str, ...] = ()    # user_ids of real accounts this session tried to verify as
+    verified_turn: int | None = None
+    new_device: bool = False                # verified from an IP the account had not verified from before
 
     # Reset every turn
     user_message: str = ""
+    client_ip: str | None = None
     classification: Classification | None = None
     chunks: tuple[Chunk, ...] = ()
     facts: Mapping[str, Any] = field(default_factory=_empty)
@@ -91,9 +98,10 @@ class AgentState:
         return replace(self, tool_log=(*self.tool_log, entry))
 
 
-def start_turn(state: AgentState, message: str) -> AgentState:
+def start_turn(state: AgentState, message: str, client_ip: str | None = None) -> AgentState:
     return replace(
-        state, turn=state.turn + 1, user_message=message, classification=None, chunks=(), facts=_empty(),
+        state, turn=state.turn + 1, user_message=message, client_ip=client_ip, classification=None, chunks=(),
+        facts=_empty(),
         tool_log=(), target_charge_id=None, escalation_reason=None, reply=None, steps_taken=0,
         node=Node.CLASSIFY_INTENT,
     )

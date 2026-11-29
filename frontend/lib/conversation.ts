@@ -7,10 +7,14 @@ export interface Escalation { reason: string; ticket_id: string | null; priority
 export interface TurnError { code: string; message: string; retryable: boolean }
 
 export type Channel = "chat" | "voice";
+/** bot: the AI answers. awaiting_human: a ticket is open. human: a person has taken over (log D41). */
+export type Mode = "bot" | "awaiting_human" | "human";
 
 export interface Message {
   id: string;
-  role: "user" | "assistant";
+  /** human_agent and system messages come from the console through the updates poll, never from the AI. */
+  role: "user" | "assistant" | "human_agent" | "system";
+  author?: string | null;
   via: Channel;
   text: string;
   steps: Step[];
@@ -27,12 +31,18 @@ export interface Conversation {
   turns: Turn[];
   busy: boolean;
   lastPrompt: string | null;
+  mode: Mode;
+  humanAgent: string | null;
+  updatesCursor: number;
 }
+
+export interface UpdateEntry { seq: number; role: "human_agent" | "system"; text: string; author: string | null; at: string }
+export interface SessionUpdate { mode: Mode; human_agent: string | null; entries: UpdateEntry[] }
 
 export interface Totals { latencyMs: number; tokensIn: number; tokensOut: number; costUsd: number }
 
 export function initialConversation(): Conversation {
-  return { messages: [], turns: [], busy: false, lastPrompt: null };
+  return { messages: [], turns: [], busy: false, lastPrompt: null, mode: "bot", humanAgent: null, updatesCursor: 0 };
 }
 
 function message(id: string, role: Message["role"], text: string, via: Channel): Message {
@@ -43,6 +53,7 @@ function message(id: string, role: Message["role"], text: string, via: Channel):
 export function startTurn(state: Conversation, prompt: string, via: Channel = "chat"): Conversation {
   const n = state.turns.length + 1;
   return {
+    ...state,
     messages: [...state.messages, message(`u${n}`, "user", prompt, via), message(`a${n}`, "assistant", "", via)],
     turns: [...state.turns, { id: `t${n}`, prompt, rows: [] }],
     busy: true,
@@ -76,7 +87,7 @@ export function applyEvent(state: Conversation, event: AgentEvent): Conversation
     case "tool":
       return updateReply(state, (m) => ({ ...m, tools: [...m.tools, event.data] }));
     case "escalation":
-      return updateReply(state, (m) => ({ ...m, escalation: event.data }));
+      return { ...updateReply(state, (m) => ({ ...m, escalation: event.data })), mode: "awaiting_human" };
     case "error":
       return updateReply(state, (m) => ({ ...m, error: event.data }));
     case "trace": {
@@ -86,8 +97,29 @@ export function applyEvent(state: Conversation, event: AgentEvent): Conversation
       });
     }
     case "done":
-      return { ...state, busy: false };
+      return { ...dropSilentReply(state), busy: false };
   }
+}
+
+/** While a person has the chat the AI sends nothing, so its placeholder bubble goes (log D41). */
+function dropSilentReply(state: Conversation): Conversation {
+  const last = state.messages[state.messages.length - 1];
+  const isSilent = last?.role === "assistant" && !last.text && last.steps.length === 0 && last.tools.length === 0
+    && !last.error && !last.escalation;
+  return isSilent ? { ...state, messages: state.messages.slice(0, -1) } : state;
+}
+
+/** Adds what the console sent since the last poll: human messages and decisions. */
+export function applyUpdates(state: Conversation, update: SessionUpdate): Conversation {
+  const fresh = update.entries.filter((e) => e.seq > state.updatesCursor);
+  const added: Message[] = fresh.map((e) => ({ ...message(`h${e.seq}`, e.role, e.text, "chat"), author: e.author }));
+  return {
+    ...state,
+    messages: [...state.messages, ...added],
+    mode: update.mode,
+    humanAgent: update.human_agent,
+    updatesCursor: fresh.reduce((max, e) => Math.max(max, e.seq), state.updatesCursor),
+  };
 }
 
 /** Ends a turn the stream did not finish, for example when the network drops. */

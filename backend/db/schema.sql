@@ -16,3 +16,18 @@ create index if not exists chunks_embedding_hnsw
 -- Block Supabase's public REST API from reading this table. The backend connects
 -- as the postgres role, which bypasses RLS.
 alter table chunks enable row level security;
+
+-- Support Desk demo state: one JSON snapshot per visitor company, chat session and transcript
+-- (app/desk/persistence.py), so a demo survives the free server sleeping.
+create table if not exists desk_snapshots (
+    kind         text not null,        -- workspace | session | transcript
+    key          text not null,        -- workspace id or session id
+    workspace_id text not null,
+    data         jsonb not null,
+    updated_at   timestamptz not null default now(),
+    primary key (kind, key)
+);
+
+create index if not exists desk_snapshots_workspace on desk_snapshots (workspace_id);
+
+alter table desk_snapshots enable row level security;

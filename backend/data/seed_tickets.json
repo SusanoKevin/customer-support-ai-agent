@@ -1,0 +1,11 @@
+{
+  "_comment": "Tickets from other sources that every new demo company starts with, so the inbox looks like a real helpdesk. minutes_ago is relative to the visitor's first visit.",
+  "tickets": [
+    {"source": "email", "user_id": "u_1001", "team": "billing", "priority": "normal", "reason": "billing_question", "minutes_ago": 95,
+     "summary": "Email from Maya Chen: can we add 2 seats mid-cycle, and how is it prorated?"},
+    {"source": "email", "user_id": "u_1004", "team": "billing", "priority": "normal", "reason": "contract_question", "minutes_ago": 240,
+     "summary": "Email from Lee Novak: our contract shows as suspended, what do we need to do to reactivate it?"},
+    {"source": "staff", "user_id": "u_1002", "team": "general", "priority": "low", "reason": "follow_up", "minutes_ago": 30, "owner": "Priya",
+     "summary": "Follow up with Dev Patel about their annual renewal and seat count before 1 December."}
+  ]
+}

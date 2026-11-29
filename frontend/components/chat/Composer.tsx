@@ -6,8 +6,8 @@ const MAX_LENGTH = 2000; // matches ChatRequest.message in backend/app/main.py
 interface ComposerProps {
   disabled: boolean;
   onSend: (text: string) => void;
-  /** Starts a live voice call. Runs inside the click, which phones need to start audio. */
-  onMic: () => void;
+  /** Starts a live voice call. Runs inside the click, which phones need to start audio. Absent while a person has the chat. */
+  onMic?: () => void;
 }
 
 export function Composer({ disabled, onSend, onMic }: ComposerProps) {
@@ -43,9 +43,9 @@ export function Composer({ disabled, onSend, onMic }: ComposerProps) {
       <button
         type="button"
         onClick={onMic}
-        disabled={disabled}
+        disabled={disabled || !onMic}
         aria-label="Start a voice call"
-        title="Talk to the assistant"
+        title={onMic ? "Talk to the assistant" : "Voice is off while a person from our team is in this chat"}
         className="flex size-11 shrink-0 items-center justify-center rounded-xl border border-line text-muted transition hover:border-accent hover:text-accent disabled:opacity-40"
       >
         <svg aria-hidden viewBox="0 0 24 24" className="size-5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">

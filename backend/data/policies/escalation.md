@@ -6,11 +6,11 @@ Escalate to a human when identity cannot be verified, when the request is outsid
 
 ## Ticket priority
 Tiers: free, pro, enterprise
-Use high priority for outages, security concerns, and all Enterprise refund escalations. Use normal priority for billing disputes and over-limit refunds. Use low priority for feature requests and general feedback.
+Use high priority for outages, security concerns, and all Enterprise refund requests. Use normal priority for billing disputes and Pro refund requests. Use low priority for feature requests and general feedback.
 
 ## Appeals
 Tiers: free, pro, enterprise
-A customer who disagrees with a refund decision can ask for a human review. The assistant creates one support ticket for the review and shares its number. Only a human reviewer can approve an exception to the refund policy.
+A customer who disagrees with a refund decision can ask for a human review. The assistant creates one support ticket for the review and shares its number. Only a person on our team decides a refund or an exception to the refund policy.
 
 ## Who can request a refund
 Tiers: free, pro, enterprise

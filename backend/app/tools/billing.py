@@ -23,7 +23,8 @@ REFUND_WINDOW_DAYS = 30
 
 PaymentStatus = Literal["active", "expired", "closed"]
 RefundStatus = Literal["pending", "succeeded", "failed"]
-RefundKind = Literal["agent", "human_approved"]
+# within_policy: a human approved a refund the policy allows; human_approved: a human made an exception (log D40).
+RefundKind = Literal["within_policy", "human_approved"]
 DisputeStatus = Literal["open", "closed"]
 
 

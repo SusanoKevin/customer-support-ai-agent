@@ -1,18 +1,20 @@
+import Link from "next/link";
 import { SupportWidget } from "@/components/SupportWidget";
 
-// Every claim here matches the code: limits in backend/app/tools/actions.py, the gate in backend/app/config.py.
+// Every claim here matches the code: the policy check in backend/app/tools/actions.py, the gates in
+// backend/app/agent/guardrails.py, the console in backend/app/agent/console.py (log D40 to D45).
 const FEATURES = [
-  { title: "Streaming chat with live steps", body: "Each turn shows what the agent is doing (checking identity, searching policy, processing a refund) and every tool call with its input and result." },
+  { title: "Streaming chat with live steps", body: "Each turn shows what the agent is doing (checking identity, searching policy, filing a request) and every tool call with its input and result." },
   { title: "Live two-way voice", body: "Tap the mic to talk. Voice hands account work to the same chat agent on the same session, so it follows every rule the chat does." },
-  { title: "Answers grounded in policy", body: "Retrieval over the policy documents with a similarity gate. Answers must cite the excerpts they use, and when the policy does not cover a question the agent says so instead of guessing." },
-  { title: "Refunds guarded in code", body: "The model labels the request; code decides. Ownership, contract status, the 30-day window and per-tier limits ($50 Pro, $500 Enterprise per charge) are checked from records." },
-  { title: "Human handoff", body: "Over-limit refunds, security or legal issues and \"talk to a person\" open a ticket with the right priority, and the customer is told what happens next." },
+  { title: "Answers grounded in policy", body: "Retrieval over the policy documents with a similarity gate. Answers cite the help articles they use, and an answer that promises an outcome is blocked before the customer sees it." },
+  { title: "People approve every refund", body: "The AI has no tool that moves money. It checks the request against policy from records, files a ticket for the Billing team with its triage note, and never promises the outcome." },
+  { title: "Agent console with override", body: "Support staff see every ticket the AI filed, tagged AI agent, read any AI chat in full and take it over. The AI stays silent until they hand it back." },
   { title: "Per-step cost trace", body: "Open the chart icon in the chat to see latency, tokens and cost for every step, every turn and the whole session." },
 ];
 
 const DEMO_ACCOUNTS = [
-  { email: "maya@example.com", last4: "4242", account: "Pro, active", tryThis: "Refund $30 on invoice in_m1, then ask for $80 more" },
-  { email: "dev@example.com", last4: "1881", account: "Enterprise, active", tryThis: "Ask for a larger refund (limit $500 per charge)" },
+  { email: "maya@example.com", last4: "4242", account: "Pro, active", tryThis: "Ask for $30 back on invoice in_m1, then approve it in the agent console" },
+  { email: "dev@example.com", last4: "1881", account: "Enterprise, active", tryThis: "Say you were charged twice (goes to Billing as high priority)" },
   { email: "sam@example.com", last4: "0007", account: "Free, expired", tryThis: "Ask for a refund (not eligible)" },
   { email: "lee@example.com", last4: "5150", account: "Pro, suspended", tryThis: "Ask about your plan or a refund" },
 ];
@@ -24,6 +26,8 @@ export default function Home() {
         <nav className="mx-auto flex max-w-5xl items-center gap-2 px-4 py-3 text-sm sm:px-6">
           <span className="flex size-7 items-center justify-center rounded-md bg-accent text-xs font-bold text-on-accent">S</span>
           <span className="font-semibold">Customer Support AI Agent</span>
+          <Link href="/help" className="ml-auto text-muted hover:text-fg">Help Center</Link>
+          <Link href="/agent" className="text-muted hover:text-fg">Agent console</Link>
         </nav>
       </header>
 
@@ -31,10 +35,10 @@ export default function Home() {
         <section className="py-14 text-center sm:py-20">
           <p className="text-xs font-medium tracking-wide text-accent uppercase">Billing and refunds support, chat and voice</p>
           <h1 className="mx-auto mt-3 max-w-3xl text-3xl font-semibold tracking-tight sm:text-5xl">
-            An AI support agent that follows the refund policy, not the conversation.
+            An AI front desk that answers, routes, and leaves every refund to a person.
           </h1>
           <p className="mx-auto mt-4 max-w-xl text-sm text-muted sm:text-base">
-            Open the chat in the corner to try it. Type a question or tap the mic to talk.
+            Open the chat in the corner to try it, then open the agent console in another tab to see the ticket and decide it.
           </p>
         </section>
 

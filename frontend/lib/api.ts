@@ -1,3 +1,4 @@
+import type { SessionUpdate } from "./conversation";
 import type { AgentEvent } from "./events";
 import { getWorkspaceId } from "./session";
 import { SseParser } from "./sse";
@@ -79,4 +80,25 @@ export async function fetchVoiceToken(sessionId: string, signal?: AbortSignal): 
     throw new ChatRequestError("Voice couldn't start. Please try again.", true);
   }
   return { token: body.token, model: body.model, expiresAt: String(body.expires_at ?? "") };
+}
+
+/** Human messages and decisions since `after`, for the widget's poll while a person is involved (log D41). */
+export async function fetchUpdates(sessionId: string, after: number, signal?: AbortSignal): Promise<SessionUpdate> {
+  // The workspace lets the server reload this chat after a restart (backend desk/persistence.py).
+  const query = `after=${after}&workspace_id=${encodeURIComponent(getWorkspaceId())}`;
+  const response = await fetch(`${API_BASE}/api/sessions/${encodeURIComponent(sessionId)}/updates?${query}`, { signal });
+  if (!response.ok) throw await errorFrom(response, `Updates failed (error ${response.status}).`);
+  const body = (await response.json()) as Partial<SessionUpdate>;
+  return { mode: body.mode ?? "bot", human_agent: body.human_agent ?? null, entries: Array.isArray(body.entries) ? body.entries : [] };
+}
+
+export interface HelpSection { heading: string; slug: string; text: string; tiers: string[] }
+export interface HelpArticle { doc: string; title: string; sections: HelpSection[] }
+export interface HelpIndexEntry { doc: string; title: string; sections: string[] }
+
+/** The help center is the policy docs the AI cites, served by the backend (log D45). */
+export async function fetchHelp<T extends HelpArticle | { articles: HelpIndexEntry[] }>(doc?: string): Promise<T> {
+  const response = await fetch(`${API_BASE}/api/help${doc ? `/${encodeURIComponent(doc)}` : ""}`);
+  if (!response.ok) throw await errorFrom(response, response.status === 404 ? "There is no such help article." : "The help center is unavailable.");
+  return (await response.json()) as T;
 }

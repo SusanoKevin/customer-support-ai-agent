@@ -1,4 +1,4 @@
-import { citedSources, splitCitations, type Source } from "@/lib/citations";
+import { citedSources, helpHref, splitCitations, type Source } from "@/lib/citations";
 import type { Message } from "@/lib/conversation";
 import { EscalationBanner } from "./EscalationBanner";
 import { StepIndicator } from "./StepIndicator";
@@ -16,6 +16,23 @@ export function MessageBubble({ message, live, onRetry }: MessageBubbleProps) {
       <div className="flex flex-col items-end gap-1">
         {message.via === "voice" && <span className="text-[11px] text-muted">Said in voice</span>}
         <p className="max-w-[85%] whitespace-pre-wrap rounded-2xl rounded-br-sm bg-accent px-4 py-2 text-sm text-on-accent">
+          {message.text}
+        </p>
+      </div>
+    );
+  }
+  if (message.role === "system") {
+    return (
+      <p role="status" className="mx-auto max-w-[92%] rounded-lg border border-line bg-surface-2 px-3 py-2 text-center text-xs text-muted">
+        {message.text}
+      </p>
+    );
+  }
+  if (message.role === "human_agent") {
+    return (
+      <div className="flex max-w-[92%] flex-col gap-1">
+        <span className="text-[11px] font-medium text-ok">{message.author ?? "Our team"} · Support team</span>
+        <p className="whitespace-pre-wrap rounded-2xl rounded-bl-sm border border-ok/40 bg-ok/10 px-4 py-2 text-sm leading-relaxed">
           {message.text}
         </p>
       </div>
@@ -70,17 +87,28 @@ function AnswerText({ text, sources }: { text: string; sources: Source[] }) {
   });
 }
 
-/** Plain text, not links: the sections live in the policy documents, not on a page. */
+/** Each cited section links to its help center article (log D45). */
 function SourceList({ sources }: { sources: Source[] }) {
   return (
     <div className="px-1 text-[11px] text-muted">
-      <p className="font-medium">Sources</p>
+      <p className="font-medium">Help articles</p>
       <ol className="mt-0.5 space-y-0.5">
-        {sources.map((s, i) => (
-          <li key={s.id}>
-            [{i + 1}] {s.title} <span className="opacity-70">({s.doc} policy)</span>
-          </li>
-        ))}
+        {sources.map((s, i) => {
+          const href = helpHref(s);
+          return (
+            <li key={s.id}>
+              [{i + 1}]{" "}
+              {href ? (
+                <a href={href} target="_blank" rel="noopener" className="text-accent underline-offset-2 hover:underline">
+                  {s.title}
+                </a>
+              ) : (
+                s.title
+              )}{" "}
+              <span className="opacity-70">({s.doc} policy)</span>
+            </li>
+          );
+        })}
       </ol>
     </div>
   );

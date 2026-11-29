@@ -1,19 +1,56 @@
-"""Stores for records the agent creates: refunds and support tickets.
+"""Stores for records the agent creates: refunds, support tickets, and notices to account holders.
 
 Records are frozen; a store only ever adds a record or replaces one with a new version.
 In-memory versions run the demo and the tests. Postgres versions replace them later (L8, L12)
 behind the same protocols.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from types import MappingProxyType
 from typing import Any, Literal, Mapping, Protocol
 
+from app.desk.audit import InMemoryAuditLog
 from app.tools.billing import Refund
 
 Priority = Literal["low", "normal", "high"]
 TicketStatus = Literal["open", "resolved"]
+Team = Literal["billing", "technical", "account_security", "general"]
+# Where a ticket came from. Only ai_agent tickets carry the AI tag in the desk.
+TicketSource = Literal["ai_agent", "email", "staff"]
+TICKET_SOURCES: frozenset[str] = frozenset({"ai_agent", "email", "staff"})
+Decision = Literal["approved", "denied", "resolved"]
+MessageKind = Literal["reply", "note"]  # reply: the customer sees it; note: staff only
+
+
+@dataclass(frozen=True)
+class Resolution:
+    """What a human agent decided. The AI never writes one (log D40)."""
+
+    decision: Decision
+    reviewer: str
+    note: str
+    decided_at: datetime
+    amount_usd: float | None = None
+    refund_id: str | None = None
+    internal_note: str = ""  # for finance and audit; never shown to the customer
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"decision": self.decision, "reviewer": self.reviewer, "note": self.note,
+                "decided_at": self.decided_at.isoformat(), "amount_usd": self.amount_usd,
+                "refund_id": self.refund_id, "internal_note": self.internal_note}
+
+
+@dataclass(frozen=True)
+class TicketMessage:
+    kind: MessageKind
+    author: str
+    text: str
+    at: datetime
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "author": self.author, "text": self.text, "at": self.at.isoformat()}
 
 
 @dataclass(frozen=True)
@@ -25,8 +62,15 @@ class Ticket:
     priority: Priority
     issue_key: str
     status: TicketStatus
-    created_at: date
+    created_at: datetime
     packet: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
+    team: Team = "general"
+    source: TicketSource = "ai_agent"
+    resolution: Resolution | None = None
+    owner: str | None = None
+    first_human_reply_at: datetime | None = None
+    messages: tuple[TicketMessage, ...] = ()
+    approval_requested_by: str | None = None  # an agent asked an approver to decide this refund (P23)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -35,9 +79,16 @@ class Ticket:
             "summary": self.summary,
             "reason": self.reason,
             "priority": self.priority,
+            "team": self.team,
+            "source": self.source,
             "status": self.status,
             "created_at": self.created_at.isoformat(),
             "packet": dict(self.packet),
+            "resolution": self.resolution.as_dict() if self.resolution else None,
+            "owner": self.owner,
+            "first_human_reply_at": self.first_human_reply_at.isoformat() if self.first_human_reply_at else None,
+            "messages": [m.as_dict() for m in self.messages],
+            "approval_requested_by": self.approval_requested_by,
         }
 
 
@@ -56,6 +107,69 @@ class TicketStore(Protocol):
 
     def save(self, ticket: Ticket) -> None: ...
 
+    def all(self) -> tuple[Ticket, ...]: ...
+
+
+NoticeKind = Literal["request_filed", "refund_held", "refund_approved", "refund_denied", "case_reply"]
+
+
+@dataclass(frozen=True)
+class Notice:
+    """A message to the email on file, never to an address given in chat (log D39)."""
+
+    notice_id: str
+    user_id: str
+    to: str
+    kind: NoticeKind
+    subject: str
+    body: str
+    created_at: date
+
+
+class Outbox(Protocol):
+    def add(self, notice: Notice) -> None: ...
+
+    def for_user(self, user_id: str) -> tuple[Notice, ...]: ...
+
+
+class KnownDevices(Protocol):
+    def seen(self, user_id: str) -> tuple[str, ...]: ...
+
+    def add(self, user_id: str, client_ip: str) -> None: ...
+
+
+class InMemoryOutbox:
+    """Stands in for an email provider in the demo (log L38)."""
+
+    def __init__(self) -> None:
+        self._notices: tuple[Notice, ...] = ()
+
+    def add(self, notice: Notice) -> None:
+        self._notices = (*self._notices, notice)
+
+    def for_user(self, user_id: str) -> tuple[Notice, ...]:
+        return tuple(n for n in self._notices if n.user_id == user_id)
+
+    def all(self) -> tuple[Notice, ...]:
+        return self._notices
+
+
+KNOWN_DEVICES_PER_ACCOUNT = 20
+
+
+class InMemoryKnownDevices:
+    """Client IPs each account has verified from, newest last, capped so memory stays bounded."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, tuple[str, ...]] = {}
+
+    def seen(self, user_id: str) -> tuple[str, ...]:
+        return self._seen.get(user_id, ())
+
+    def add(self, user_id: str, client_ip: str) -> None:
+        kept = tuple(ip for ip in self.seen(user_id) if ip != client_ip)
+        self._seen = {**self._seen, user_id: (*kept, client_ip)[-KNOWN_DEVICES_PER_ACCOUNT:]}
+
 
 class InMemoryRefundLedger:
     def __init__(self, seed: tuple[Refund, ...]) -> None:
@@ -70,22 +184,61 @@ class InMemoryRefundLedger:
     def add(self, refund: Refund) -> None:
         self._refunds = (*self._refunds, refund)
 
+    def all(self) -> tuple[Refund, ...]:
+        return self._refunds
+
+
+class DeskSettings:
+    """Per-company switches set by a team lead or admin (P21)."""
+
+    def __init__(self, ai_paused: bool = False) -> None:
+        self._ai_paused = ai_paused
+
+    def ai_paused(self) -> bool:
+        return self._ai_paused
+
+    def set_ai_paused(self, paused: bool) -> None:
+        self._ai_paused = paused
+
+
+@dataclass(frozen=True)
+class Workspace:
+    """One visitor's demo company: its refund ledger, tickets, notices and audit log (PLAN.md decision 2)."""
+
+    ledger: "InMemoryRefundLedger"
+    tickets: "InMemoryTicketStore"
+    outbox: InMemoryOutbox
+    audit: InMemoryAuditLog
+    settings: DeskSettings = field(default_factory=DeskSettings)
+
 
 class DemoWorkspaces:
-    """One refund ledger and ticket store per visitor, seeded from the demo billing data.
+    """One demo company per visitor, seeded from the demo billing data plus a few tickets from other sources.
 
     The public demo shares one server, so with a single ledger the first visitor's refund blocks the next
     visitor's identical demo (review H1). Keyed by a browser-held workspace id, so "New session" in one
-    browser keeps that visitor's refunds and the 90-day rule still holds for them.
+    browser keeps that visitor's refunds and the 90-day rule still holds for them. The desk only ever sees the
+    caller's own workspace (log L46).
     """
 
-    def __init__(self, seed: tuple[Refund, ...]) -> None:
+    def __init__(self, seed: tuple[Refund, ...], seed_tickets: Callable[["TicketStore"], None] | None = None) -> None:
         self._seed = tuple(seed)
-        self._stores: dict[str, tuple[InMemoryRefundLedger, "InMemoryTicketStore"]] = {}
+        self._seed_tickets = seed_tickets
+        self._stores: dict[str, Workspace] = {}
 
-    def stores_for(self, workspace_id: str) -> tuple["InMemoryRefundLedger", "InMemoryTicketStore"]:
+    def has(self, workspace_id: str) -> bool:
+        return workspace_id in self._stores
+
+    def put(self, workspace_id: str, workspace: Workspace) -> None:
+        """A company restored from storage (desk/persistence.py); never seeded again."""
+        self._stores = {**self._stores, workspace_id: workspace}
+
+    def stores_for(self, workspace_id: str) -> Workspace:
         if workspace_id not in self._stores:
-            fresh = (InMemoryRefundLedger(self._seed), InMemoryTicketStore())
+            fresh = Workspace(InMemoryRefundLedger(self._seed), InMemoryTicketStore(), InMemoryOutbox(),
+                              InMemoryAuditLog())
+            if self._seed_tickets is not None:
+                self._seed_tickets(fresh.tickets)
             self._stores = {**self._stores, workspace_id: fresh}
         return self._stores[workspace_id]
 
@@ -102,3 +255,6 @@ class InMemoryTicketStore:
 
     def save(self, ticket: Ticket) -> None:
         self._tickets = {**self._tickets, ticket.ticket_id: ticket}
+
+    def all(self) -> tuple[Ticket, ...]:
+        return tuple(self._tickets.values())

@@ -1,7 +1,8 @@
 """One function per state machine node. Each takes a state and returns a new state plus events.
 
 The model labels the message (classify_intent) and writes grounded answers (respond).
-Every routing and escalation decision below is plain code.
+Every routing and escalation decision below is plain code. The AI has no authority (log D40):
+a refund request is checked against policy, filed as a ticket for a human agent, and nothing more.
 """
 
 import re
@@ -11,17 +12,19 @@ from typing import Any
 
 from app.agent import templates
 from app.agent.deps import Deps
-from app.agent.guardrails import grounding_gate, normalize_citations, retrieval_gate
+from app.agent.guardrails import grounding_gate, normalize_citations, promise_gate, retrieval_gate
 from app.agent.llm import Usage
+from app.agent.risk import FAST_REFUND_TURNS, assess_risk
 from app.agent.state import (
     ACCOUNT_INTENTS, ACTION_INTENTS, MAX_DISPUTES, MAX_IDENTITY_ATTEMPTS, AgentState, Node, recent_turns,
 )
 from app.agent.tool_runner import ToolCall, run_tool
-from app.events import EscalationEvent, Event, TokenEvent
+from app.events import ErrorEvent, EscalationEvent, Event, TokenEvent
 from app.rag.retriever import Chunk
-from app.tools.accounts import find_account, verify_account
-from app.tools.actions import create_ticket, issue_refund, ticket_priority
+from app.tools.accounts import find_account, find_by_email, verify_account
+from app.tools.actions import check_refund_policy, create_ticket, ticket_priority, ticket_team
 from app.tools.billing import get_refund_status, lookup_charges
+from app.tools.notifications import notify_account_holder
 from app.tools.policies import retrieve_policy
 
 SETTLEMENT_BUSINESS_DAYS = 10
@@ -32,14 +35,11 @@ EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 DIGIT_RUN = re.compile(r"\b\d{4,}\b")
 MIN_REFUND_USD = 0.01
 NEGATIVE_AMOUNT = re.compile(r"(?<![\w-])-\s*\$?\s*\d|\$\s*-\s*\d")  # "-20", "-$20", "$-20"; not "double-charge"
-# Declines that policy routes to a person rather than explaining and moving on.
-ESCALATE_ON_DECLINE = {
-    "over_tier_limit": "over_tier_limit",
-    "outside_refund_window": "outside_refund_window",
-    "refund_frequency_limit": "refund_frequency_limit",
-    "dispute_open": "open_dispute",
-    "contract_not_active": "contract_not_active",
-}
+# The policy rule a refund request breaks, as the ticket reason the human agent sees.
+RULE_REASONS = {"dispute_open": "open_dispute"}
+# Facts for the human agent only. The answer model never sees them, so it cannot tell an impostor
+# which signals fired (log D38) or tell a customer how a review will go (log D43).
+REVIEWER_ONLY_FACTS = frozenset({"risk", "triage"})
 MONTHS = {m: f"{i:02d}" for i, m in enumerate(
     ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
      "november", "december"], start=1)}
@@ -89,8 +89,24 @@ def _refresh_mode(state: AgentState, deps: Deps) -> AgentState:
     return state if ticket is not None and ticket.status == "open" else replace(state, mode="bot", open_ticket_id=None)
 
 
+def _names_other_account(state: AgentState) -> bool:
+    """A verified session gave a different email (log D38)."""
+    email = state.classification.email
+    return state.account is not None and bool(email) and email.strip().lower() != state.account.email
+
+
+def _note_tried(state: AgentState, email: str) -> AgentState:
+    tried = find_by_email(email)
+    if tried is None or tried.user_id in state.accounts_tried:
+        return state
+    return replace(state, accounts_tried=(*state.accounts_tried, tried.user_id))
+
+
 def _route(state: AgentState, deps: Deps) -> AgentState:
     intent = state.intent
+    # Before any other routing: the other account's details are never checked, and no action runs on this one.
+    if intent in ACCOUNT_INTENTS | {"provide_identity"} and _names_other_account(state):
+        return _reply(_note_tried(state, state.classification.email), templates.LINKED_TO_ANOTHER_ACCOUNT)
     # Refund status stays open: it only reads the ledger (review M1).
     if state.mode == "awaiting_human" and intent in ACTION_INTENTS | {"wants_human"}:
         return _reply(state, templates.awaiting_human(state.open_ticket_id))
@@ -125,6 +141,8 @@ async def verify_account_node(state: AgentState, deps: Deps) -> Step:
     email_key = email.strip().lower()
     if deps.email_failures.check(email_key) is not None:  # log P16: checked before the tool, so no guess is tested
         return Step(_reply(state, templates.EMAIL_LOCKED, pending=None))
+    # Only emails of real accounts count, so a typo is not mistaken for someone working through a list (D38).
+    state = _note_tried(state, email_key)
 
     call = await _tool(deps, "verify_account", verify_account, {"email": email, "last4": c.last4})
     state = replace(state.logged(call.log_entry), last_email=email)
@@ -139,10 +157,20 @@ async def verify_account_node(state: AgentState, deps: Deps) -> Step:
                     call.events)
 
     account = find_account(call.result.data["user_id"])
-    state = replace(state, account=account, identity_failures=0, pending=None)
+    new_device = _is_new_device(deps, account.user_id, state.client_ip)
+    if state.client_ip:
+        deps.known_devices.add(account.user_id, state.client_ip)
+    state = replace(state, account=account, identity_failures=0, pending=None, verified_turn=state.turn,
+                    new_device=new_device)
     if request is None or request.intent == "provide_identity":
         return Step(_reply(state, templates.verified(account.name)), call.events)
     return Step(_to(state, Node.RETRIEVE_POLICY, classification=request), call.events)
+
+
+def _is_new_device(deps: Deps, user_id: str, client_ip: str | None) -> bool:
+    """An IP the account never verified from. With no history there is nothing to compare, so no signal."""
+    known = deps.known_devices.seen(user_id)
+    return client_ip is not None and bool(known) and client_ip not in known
 
 
 # --- retrieve_policy --------------------------------------------------------
@@ -234,12 +262,12 @@ def _refund_request(state: AgentState, charges: list[dict[str, Any]]) -> AgentSt
         if not target["in_refund_window"]:
             return _escalate(state, "outside_refund_window")
         return _reply(state, templates.ask_amount(target))
-    return _to(state, Node.ISSUE_REFUND)
+    return _to(state, Node.FILE_REFUND_REQUEST)
 
 
 def _clear_amount(amount_usd: float | None, message: str) -> bool:
     """A refund amount the customer clearly asked for. The classifier drops a minus sign (log L35), and an
-    amount under a cent rounds to $0.00, which issue_refund rejects as a tool error (log L36)."""
+    amount under a cent rounds to $0.00, which the policy check rejects as a tool error (log L36)."""
     if amount_usd is None or round(amount_usd, 2) < MIN_REFUND_USD:
         return False
     return NEGATIVE_AMOUNT.search(message) is None
@@ -275,51 +303,68 @@ async def _refund_status(state: AgentState, deps: Deps) -> Step:
     return Step(_to(state, Node.RESPOND, last_was_refusal=True), call.events)
 
 
-# --- issue_refund -----------------------------------------------------------
+# --- file_refund_request ------------------------------------------------
+
+def mask_contact(message: str) -> str:
+    """Email and any run of 4+ digits masked, for text human agents read in the console (log F6)."""
+    return DIGIT_RUN.sub("****", EMAIL.sub("[email]", message)).strip()
+
 
 def refund_reason(message: str) -> str:
     """The customer's own words for the human reviewer, with email and card digits masked (log F6)."""
-    masked = DIGIT_RUN.sub("****", EMAIL.sub("[email]", message)).strip()
+    masked = mask_contact(message)
     if len(masked) < REFUND_REASON_MIN_CHARS:
         return "Customer confirmed the refund request"
     return masked[:REFUND_REASON_MAX_CHARS]
 
 
-async def issue_refund_node(state: AgentState, deps: Deps) -> Step:
-    amount = round(state.classification.amount_usd, 2)
-    call = await _tool(deps, "issue_refund", issue_refund, {
-        "user_id": state.account.user_id, "charge_id": state.target_charge_id, "amount_usd": amount,
-        "reason": refund_reason(state.user_message),
-        "idempotency_key": f"{state.session_id}:{state.turn}:{state.target_charge_id}:{amount}",
+def risk_signals(state: AgentState) -> dict[str, bool]:
+    fast = state.verified_turn is not None and state.turn - state.verified_turn <= FAST_REFUND_TURNS
+    return {"several_accounts_tried": len(state.accounts_tried) >= 2, "new_device": state.new_device,
+            "refund_right_after_verify": fast, "pressure_language": state.classification.pressure}
+
+
+async def _notify(state: AgentState, deps: Deps, kind: str, reference: str,
+                  amount_usd: float) -> tuple[AgentState, tuple[Event, ...]]:
+    """Tells the email on file. A failed notice shows in the drawer and the reviewer's log, but never changes
+    the customer's reply or marks the step failed: the refund itself is unaffected (same rule as B1)."""
+    call = await _tool(deps, "notify_account_holder", notify_account_holder, {
+        "user_id": state.account.user_id, "kind": kind, "amount_usd": amount_usd,
+        "invoice_id": _invoice_id(state, state.target_charge_id), "reference": reference,
+        "outbox": deps.outbox, "today": deps.today(),
+    })
+    return state.logged(call.log_entry), tuple(e for e in call.events if not isinstance(e, ErrorEvent))
+
+
+async def file_refund_request_node(state: AgentState, deps: Deps) -> Step:
+    """Checks the request against policy and files it for a human agent. Writes no refund (log D40)."""
+    check = await _tool(deps, "assess_risk", assess_risk, risk_signals(state))
+    risk = check.result.data
+    state = state.logged(check.log_entry).with_fact("risk", risk)
+    if risk["hold"]:
+        return Step(_escalate(state, "risk_review"), check.events)
+
+    call = await _tool(deps, "check_refund_policy", check_refund_policy, {
+        "user_id": state.account.user_id, "charge_id": state.target_charge_id,
+        "amount_usd": round(state.classification.amount_usd, 2),
         "records": deps.records, "ledger": deps.ledger, "today": deps.today(),
     })
     state = state.logged(call.log_entry)
+    events = (*check.events, *call.events)
     if call.error is not None:
-        return Step(_escalate(state.with_fact("refund", "not confirmed"), "tool_failure"), call.events)
+        return Step(_escalate(state, "tool_failure"), events)
     data = call.result.data
-    if call.result.ok:
-        text = templates.refund_issued(data["amount_usd"], _invoice_id(state, data["charge_id"]), data["refund_id"],
-                                       data["replayed"])
-        return Step(_reply(state.with_fact("refund_issued", data), text, dispute_count=0, last_was_refusal=False),
-                    call.events)
-    return Step(_after_decline(state.with_fact("refund_declined", data), data), call.events)
+    if not call.result.ok:  # no one could grant it (more than was paid), so explain rather than file
+        return Step(_to(state.with_fact("refund_declined", data), Node.RESPOND, last_was_refusal=True), events)
+    triage = {**data, "customer_reason": refund_reason(state.user_message)}
+    reason = "refund_request" if data["rule"] is None else RULE_REASONS.get(data["rule"], data["rule"])
+    return Step(_escalate(state.with_fact("triage", triage), reason), events)
 
 
 def _invoice_id(state: AgentState, charge_id: str) -> str:
     """Customers know invoice numbers, not internal charge ids."""
     charges = state.facts.get("charges", ())
     return next((c["invoice_id"] for c in charges if c["charge_id"] == charge_id), charge_id)
-
-
-def _after_decline(state: AgentState, data: dict[str, Any]) -> AgentState:
-    reason = data["reason"]
-    if reason == "requires_human_review":
-        return _escalate(state, data["flag"])
-    if reason in ESCALATE_ON_DECLINE:
-        return _escalate(state, ESCALATE_ON_DECLINE[reason])
-    if state.dispute_count >= MAX_DISPUTES:
-        return _escalate(state, "charge_dispute_unresolved")
-    return _to(state, Node.RESPOND, last_was_refusal=True)
 
 
 # --- escalate ---------------------------------------------------------------
@@ -335,7 +380,8 @@ def build_packet(state: AgentState, reason: str) -> dict[str, Any]:
         "claim": {"message": state.user_message, "amount_usd": c.amount_usd if c else None,
                   "charge_ref": c.charge_ref if c else None},
         "charge_id": state.target_charge_id,
-        "records_checked": dict(state.facts),
+        "triage": state.facts.get("triage"),
+        "records_checked": {k: v for k, v in state.facts.items() if k != "triage"},
         "agent_actions": list(state.tool_log),
         "policies_cited": [ch.chunk_id for ch in state.chunks],
         "dispute_count": state.dispute_count,
@@ -343,25 +389,49 @@ def build_packet(state: AgentState, reason: str) -> dict[str, Any]:
     }
 
 
+def _problem(state: AgentState, deps: Deps) -> str:
+    """The customer's first line in this chat: the problem, not "get me someone" (P17)."""
+    transcript = deps.transcripts.get(state.session_id)
+    first = next((e.text for e in transcript.entries if e.role == "customer"), None) if transcript else None
+    return first or state.user_message
+
+
+def _topic_doc(state: AgentState) -> str | None:
+    """The policy doc closest to the question, so an unanswered technical question goes to Technical."""
+    return max(state.chunks, key=lambda c: c.similarity).doc if state.chunks else None
+
+
 async def escalate_node(state: AgentState, deps: Deps) -> Step:
     reason = state.escalation_reason or "max_steps"
     account = state.account
     tier = account.tier if account else None
     priority = ticket_priority(reason, tier)
+    team = ticket_team(reason, _topic_doc(state))
     owner = account.user_id if account else state.session_id
     call = await _tool(deps, "create_ticket", create_ticket, {
         "store": deps.tickets, "user_id": account.user_id if account else None,
-        "summary": f"{templates.TICKET_SUMMARIES.get(reason, reason)}: {state.user_message[:200]}",
-        "reason": reason, "priority": priority, "issue_key": f"{owner}:{reason}:{state.target_charge_id or ''}",
-        "packet": build_packet(state, reason), "today": deps.today(),
+        "summary": f"{templates.TICKET_SUMMARIES.get(reason, reason)}: {mask_contact(_problem(state, deps))[:200]}",
+        "reason": reason, "priority": priority, "team": team,
+        "issue_key": f"{owner}:{reason}:{state.target_charge_id or ''}",
+        "packet": build_packet(state, reason), "now": deps.now(),
     })
     state = state.logged(call.log_entry)
     if call.error is not None:
         return Step(_reply(state, templates.TICKET_FAILED), call.events)
 
     ticket = call.result.data
-    text = templates.escalated(reason, ticket["ticket_id"], tier, priority, ticket["existing"])
+    triage = state.facts.get("triage")
+    if triage is not None:  # same words whatever the policy check said: the AI never hints at the outcome
+        text = templates.refund_request_filed(triage["amount_usd"], _invoice_id(state, triage["charge_id"]),
+                                              ticket["ticket_id"], ticket["existing"])
+    else:
+        text = templates.escalated(reason, ticket["ticket_id"], team, ticket["existing"])
     events = (*call.events, EscalationEvent(reason=reason, ticket_id=ticket["ticket_id"], priority=priority))
+    notice = "refund_held" if reason == "risk_review" else "request_filed" if triage is not None else None
+    if notice is not None and not ticket["existing"]:  # the real account holder hears about every request
+        amount = triage["amount_usd"] if triage else round(state.classification.amount_usd or 0.0, 2)
+        state, sent = await _notify(state, deps, notice, ticket["ticket_id"], amount)
+        events = (*events, *sent)
     return Step(_reply(state, text, mode="awaiting_human", open_ticket_id=ticket["ticket_id"], dispute_count=0,
                        last_was_refusal=False), events)
 
@@ -374,28 +444,34 @@ def token_events(text: str) -> tuple[TokenEvent, ...]:
     return tuple(TokenEvent(text=g + (" " if i < len(groups) - 1 else "")) for i, g in enumerate(groups))
 
 
-async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, tuple[Usage, ...]]:
-    """Buffer the whole answer, check citations, regenerate once. Nothing unchecked reaches the customer.
+async def _grounded_answer(state: AgentState, deps: Deps) -> tuple[str | None, str, tuple[Usage, ...]]:
+    """Buffer the whole answer, check citations and promises, regenerate once. Nothing unchecked reaches
+    the customer.
 
-    Returns the answer (None if both drafts failed the gate) and the usage of every call made."""
+    Returns the answer (None if both drafts failed a gate), the last gate's reason, and every call's usage."""
     a = state.account
     account = {"name": a.name, "tier": a.tier, "contract_status": a.contract_status} if a else None
     excerpts = "\n".join(f"[{c.chunk_id}] {c.heading}: {c.text}" for c in state.chunks)
-    prompt = templates.answer_prompt(state.user_message, recent_turns(state), account, dict(state.facts), excerpts)
+    facts = {k: v for k, v in state.facts.items() if k not in REVIEWER_ONLY_FACTS}
+    prompt = templates.answer_prompt(state.user_message, recent_turns(state), account, facts, excerpts)
     usage: tuple[Usage, ...] = ()
+    reason = "uncited_answer"
     for _ in range(2):
         reply = await deps.llm.generate(templates.RESPOND_SYSTEM, prompt)
         usage = (*usage, reply.usage)
         answer = normalize_citations(reply.value)
-        if grounding_gate(answer, list(state.chunks)).passed:
-            return answer, usage
-    return None, usage
+        grounded = grounding_gate(answer, list(state.chunks))
+        gate = promise_gate(answer) if grounded.passed else grounded
+        if gate.passed:
+            return answer, "ok", usage
+        reason = "promise_in_answer" if grounded.passed else "uncited_answer"
+    return None, reason, usage
 
 
 async def respond(state: AgentState, deps: Deps) -> Step:
     if state.reply is not None:
         return Step(_to(state, Node.END), token_events(state.reply))
-    text, usage = await _grounded_answer(state, deps)
+    text, reason, usage = await _grounded_answer(state, deps)
     if text is None:
-        return Step(_escalate(state, "uncited_answer"), usage=usage)
+        return Step(_escalate(state, reason), usage=usage)
     return Step(_to(state, Node.END, reply=text), token_events(text), usage)

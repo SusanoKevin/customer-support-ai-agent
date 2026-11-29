@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyEvent, initialConversation, sessionTotals, startTurn } from "../conversation";
+import { applyEvent, applyUpdates, initialConversation, sessionTotals, startTurn } from "../conversation";
 import type { AgentEvent } from "../events";
 
 function run(events: AgentEvent[], message = "Refund please") {
@@ -75,5 +75,44 @@ describe("conversation reducer", () => {
   it("tags a turn that came from voice, so the shared transcript shows where it started", () => {
     const state = startTurn(startTurn(initialConversation(), "Hi"), "Refund my last charge", "voice");
     expect(state.messages.map((m) => m.via)).toEqual(["chat", "chat", "voice", "voice"]);
+  });
+});
+
+describe("human agent updates (log D41)", () => {
+  const update = (seq: number, role: "human_agent" | "system", text: string, author: string | null = null) => ({
+    seq, role, text, author, at: "2026-11-19T10:00:00+00:00",
+  });
+
+  it("an escalation starts the wait for a person", () => {
+    const state = run([{ event: "escalation", data: { reason: "refund_request", ticket_id: "tk_1", priority: "normal" } }]);
+    expect(state.mode).toBe("awaiting_human");
+  });
+
+  it("adds human messages and decisions once, in order, and remembers the cursor", () => {
+    const first = applyUpdates(initialConversation(), {
+      mode: "human", human_agent: "Alex",
+      entries: [update(3, "system", "Alex joined"), update(4, "human_agent", "Hi, I'm Alex", "Alex")],
+    });
+    expect(first.messages.map((m) => [m.role, m.text, m.author])).toEqual([
+      ["system", "Alex joined", null], ["human_agent", "Hi, I'm Alex", "Alex"],
+    ]);
+    expect(first.updatesCursor).toBe(4);
+    expect([first.mode, first.humanAgent]).toEqual(["human", "Alex"]);
+    const again = applyUpdates(first, { mode: "human", human_agent: "Alex", entries: [update(4, "human_agent", "Hi, I'm Alex", "Alex")] });
+    expect(again.messages).toHaveLength(2);
+  });
+
+  it("drops the empty reply bubble when a person has the chat and the AI stays silent", () => {
+    const state = run([{ event: "done", data: { session_id: "s" } }], "thanks Alex");
+    expect(state.messages.map((m) => m.role)).toEqual(["user"]);
+    expect(state.busy).toBe(false);
+  });
+
+  it("keeps an empty reply that carries an error so Retry still shows", () => {
+    const state = run([
+      { event: "error", data: { code: "x", message: "Oops", retryable: true } },
+      { event: "done", data: { session_id: "s" } },
+    ]);
+    expect(state.messages.map((m) => m.role)).toEqual(["user", "assistant"]);
   });
 });
